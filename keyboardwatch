@@ -1,0 +1,39 @@
+#!/bin/bash
+
+# Vacío = cualquier teclado externo. Para limitarlo a uno: "Vendor=xxxx Product=yyyy",
+# tal como aparece en /proc/bus/input/devices con el teclado conectado.
+KEYBOARD_ID=""
+
+# Bus 0003 = USB, 0005 = Bluetooth; EV=120013 = teclado con LEDs y autorepeat
+connected() {
+	awk -v id="$KEYBOARD_ID" 'BEGIN{RS=""}
+		/Bus=000[35] / && /EV=120013\n/ && (id == "" || index($0, id)) {f=1}
+		END{exit !f}' /proc/bus/input/devices
+}
+
+apply() {
+	if connected; then
+		killall xcape 2>/dev/null
+		setkeyboard
+	else
+		emulatekeyboard
+	fi
+	# Un dispositivo recién conectado puede llegar sin la repetición configurada
+	xset r rate 300 50
+}
+
+if [[ $1 == --once ]]; then
+	apply
+	exit
+fi
+
+# El monitor de una sesión gráfica anterior puede seguir vivo
+pkill -u "$USER" -f 'udevadm monitor --udev --subsystem-match=input'
+
+apply
+stdbuf -oL udevadm monitor --udev --subsystem-match=input | while read -r line; do
+	[[ $line == UDEV* ]] || continue
+	# Un solo enchufe genera varios eventos: esperar a que terminen
+	while read -r -t 1 line; do :; done
+	apply
+done

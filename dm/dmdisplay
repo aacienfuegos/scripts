@@ -5,7 +5,7 @@
 
 postrun() { # Stuff to run to clean up.
 	setwallpaper		# Fix background if screen size/arangement has changed.
-	setkeyboard		# Re-remap keys if keyboard added (for laptop bases)
+	keyboardwatch --once	# Re-remap keys if keyboard added (for laptop bases)
 	{ killall dunst ; setsid -f dunst ;} >/dev/null 2>&1 # Restart dunst to ensure proper location on screen
 	notify-send "💻 Detected $(echo "$screens" | wc -l) screens." "Using default settings..."
 	}
