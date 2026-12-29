@@ -1,5 +1,350 @@
-#!/bin/sh
+#!/usr/bin/python
 
-input=$(rbw ls | dmenu)
-[ !-z $input ] && exit
-rbw get $input | xclip -sel clip
+import ctypes
+import fcntl
+import json
+import os
+import resource
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+
+AGENT = "dmbw-agent.service"
+MENU = "dmbw-menu.service"
+CLIPBOARD_SECONDS = 30
+RBW = "/usr/bin/rbw"
+SYSTEMCTL = "/usr/bin/systemctl"
+
+
+class DmbwError(Exception):
+    pass
+
+
+def notify(message: str) -> None:
+    try:
+        subprocess.run(["/usr/bin/notify-send", "Bitwarden", message],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=1, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def systemctl(*args: str, check: bool = True, timeout: float = 12) -> bool:
+    result = subprocess.run([SYSTEMCTL, "--user", *args],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=timeout, check=False)
+    if check and result.returncode:
+        raise DmbwError("No se pudo gestionar la sesión de Bitwarden")
+    return result.returncode == 0
+
+
+def rbw(*args: str, timeout: float = 120) -> bytes:
+    result = subprocess.run([RBW, *args], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=timeout,
+                            env={**os.environ, "RBW_AGENT": "/usr/bin/false", "RBW_PROFILE": ""})
+    if result.returncode:
+        raise DmbwError("Bitwarden no pudo completar la operación")
+    return result.stdout
+
+
+def runtime_dir() -> Path:
+    return Path(os.environ["XDG_RUNTIME_DIR"])
+
+
+@contextmanager
+def control_lock() -> Iterator[None]:
+    fd = os.open(runtime_dir() / "dmbw.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as control:
+        fcntl.flock(control, fcntl.LOCK_EX)
+        yield
+
+
+def sleep_marker() -> Path:
+    return runtime_dir() / "dmbw-watch/sleeping"
+
+
+def protect_process() -> None:
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:
+        raise DmbwError("No se pudo proteger la memoria del lanzador")
+    os.umask(0o077)
+
+
+def agent_ready() -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(0.25)
+                connection.connect(str(runtime_dir() / "rbw/socket"))
+                connection.sendall(b'{"tty":null,"environment":null,"action":{"type":"Version"}}\n')
+                with connection.makefile("rb") as response:
+                    reply = json.loads(response.readline())
+                if reply.get("type") == "Version":
+                    return
+        except (OSError, ValueError):
+            time.sleep(0.05)
+    raise DmbwError("El agente de Bitwarden no está disponible")
+
+
+def start_menu() -> None:
+    if "DISPLAY" not in os.environ:
+        raise DmbwError("Abre Bitwarden desde la sesión gráfica")
+    if sleep_marker().exists():
+        raise DmbwError("La sesión está entrando en suspensión")
+    systemctl("stop", MENU)
+    if systemctl("is-active", "--quiet", AGENT, check=False):
+        try:
+            rbw("unlocked", timeout=2)
+        except (DmbwError, subprocess.TimeoutExpired):
+            systemctl("restart", AGENT)
+    else:
+        systemctl("start", AGENT)
+    if sleep_marker().exists():
+        lock_vault()
+        raise DmbwError("La sesión está entrando en suspensión")
+    systemctl("start", MENU)
+    if sleep_marker().exists():
+        lock_vault()
+
+
+def lock_vault() -> None:
+    try:
+        systemctl("stop", MENU, AGENT, timeout=3)
+    finally:
+        rbw("stop-agent", timeout=1)
+
+
+def lock_session() -> None:
+    lock_vault()
+    with control_lock():
+        if systemctl("is-active", "--quiet", AGENT, check=False):
+            lock_vault()
+
+
+def visible(value: str | None) -> str:
+    return "".join(" " if unicodedata.category(char).startswith("C") else char
+                   for char in (value or ""))
+
+
+def login_choices(entries: list[dict]) -> dict[str, str]:
+    choices: dict[str, str] = {}
+    for entry in entries:
+        if entry.get("type") != "Login":
+            continue
+        entry_id = str(uuid.UUID(entry["id"]))
+        label = "  │  ".join(filter(None, (visible(entry.get("name")),
+                                               visible(entry.get("user")),
+                                               visible(entry.get("folder"))))) or "(sin nombre)"
+        if label in choices:
+            label = f"{label}  [{entry_id}]"
+        if label in choices:
+            raise DmbwError("La lista de Bitwarden contiene entradas ambiguas")
+        choices[label] = entry_id
+    return choices
+
+
+def select_login() -> tuple[str, str] | None:
+    choices = login_choices(json.loads(rbw("list", "--raw")))
+    if not choices:
+        raise DmbwError("No hay entradas de inicio de sesión")
+    try:
+        result = subprocess.run(["/usr/local/bin/dmenu", "-l", "20", "-p", "Bitwarden"],
+                                input=("\n".join(choices) + "\n").encode(), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=300, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode == 1 and not result.stderr:
+        return None
+    if result.returncode != 0:
+        raise DmbwError("No se pudo abrir dmenu")
+    entry_id = choices.get(result.stdout.decode().removesuffix("\n"))
+    if entry_id is None:
+        return None
+    entry = json.loads(rbw("get", "--raw", entry_id))
+    if entry.get("id") != entry_id or not isinstance(entry.get("data"), dict):
+        raise DmbwError("La entrada seleccionada ha cambiado")
+    password = entry["data"].get("password")
+    username = entry["data"].get("username") or ""
+    if not isinstance(password, str) or not password:
+        raise DmbwError("La entrada no contiene una contraseña disponible")
+    if not isinstance(username, str):
+        raise DmbwError("La entrada contiene un usuario inválido")
+    return password, username
+
+
+def own_selection(selection: str, value: str) -> subprocess.Popen:
+    process = subprocess.Popen(["/usr/bin/xclip", "-quiet", "-in", "-selection", selection],
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    try:
+        assert process.stdin is not None
+        with process.stdin:
+            process.stdin.write(value.encode())
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    return process
+
+
+def stop_selection(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def type_username(username: str, timeout: float) -> None:
+    if not username:
+        notify("Esta entrada no tiene usuario")
+        return
+    if any(unicodedata.category(char).startswith("C") for char in username):
+        notify("El usuario contiene caracteres de control")
+        return
+    result = subprocess.run(["/usr/bin/xdotool", "type", "--clearmodifiers", "--file", "-"],
+                            input=username.encode(), stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    if result.returncode:
+        raise DmbwError("No se pudo pegar el usuario")
+
+
+def copy_login() -> None:
+    paste_requested = False
+
+    def request_paste(_signum: int, _frame: object) -> None:
+        nonlocal paste_requested
+        paste_requested = True
+
+    signal.signal(signal.SIGUSR1, request_paste)
+    login = select_login()
+    if login is None:
+        return
+    password, username = login
+    del login
+    owners = []
+    try:
+        deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + CLIPBOARD_SECONDS
+        if username:
+            owners.append(own_selection("secondary", username))
+        owners.append(own_selection("clipboard", password))
+        del password
+        time.sleep(0.1)
+        if any(owner.poll() is not None for owner in owners):
+            raise DmbwError("No se pudo copiar la credencial")
+        paste_requested = False
+        notify("Credencial copiada (30 s)")
+        while time.clock_gettime(time.CLOCK_BOOTTIME) < deadline:
+            if paste_requested:
+                paste_requested = False
+                remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
+                if remaining > 0:
+                    type_username(username, min(5, remaining))
+            if not username and all(owner.poll() is not None for owner in owners):
+                break
+            time.sleep(0.05)
+    finally:
+        for owner in owners:
+            stop_selection(owner)
+
+
+def watch_sleep() -> None:
+    import dbus
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    manager = dbus.Interface(bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1"),
+                            "org.freedesktop.login1.Manager")
+    loop = GLib.MainLoop()
+    inhibitor: int | None = None
+
+    def inhibit() -> int:
+        return manager.Inhibit("sleep", "dmbw", "Lock Bitwarden before sleep", "delay").take()
+
+    def prepare_for_sleep(sleeping: bool) -> None:
+        nonlocal inhibitor
+        try:
+            if sleeping:
+                sleep_marker().touch(mode=0o600)
+            lock_vault()
+            if inhibitor is not None:
+                os.close(inhibitor)
+                inhibitor = None
+            if not sleeping:
+                inhibitor = inhibit()
+                sleep_marker().unlink(missing_ok=True)
+        except (DmbwError, OSError, subprocess.SubprocessError, dbus.DBusException):
+            loop.quit()
+
+    def session_locked() -> None:
+        try:
+            lock_session()
+        except (DmbwError, OSError, subprocess.SubprocessError):
+            loop.quit()
+
+    bus.add_signal_receiver(prepare_for_sleep, signal_name="PrepareForSleep",
+                            dbus_interface="org.freedesktop.login1.Manager", bus_name="org.freedesktop.login1")
+    session_id = os.environ.get("XDG_SESSION_ID")
+    session_path = manager.GetSession(session_id) if session_id else None
+    bus.add_signal_receiver(session_locked, signal_name="Lock", path=session_path,
+                            dbus_interface="org.freedesktop.login1.Session", bus_name="org.freedesktop.login1")
+    bus.call_on_disconnection(lambda _bus: loop.quit())
+    try:
+        inhibitor = inhibit()
+        subprocess.run(["/usr/bin/systemd-notify", "--ready"], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        loop.run()
+    finally:
+        if inhibitor is not None:
+            os.close(inhibitor)
+
+
+def main() -> int:
+    protect_process()
+    action = sys.argv[1] if len(sys.argv) > 1 else "select"
+    if len(sys.argv) > 2:
+        raise DmbwError("Uso: dmbw [select|user|lock]")
+    if action == "_ready":
+        agent_ready()
+    elif action == "_select":
+        copy_login()
+    elif action == "_watch":
+        watch_sleep()
+    elif action == "user":
+        if not systemctl("is-active", "--quiet", MENU, check=False):
+            notify("No hay una credencial activa")
+        else:
+            systemctl("kill", "--kill-whom=main", "--signal=SIGUSR1", MENU)
+    elif action == "select":
+        with control_lock():
+            start_menu()
+    elif action == "lock":
+        lock_session()
+        notify("Bóveda bloqueada")
+    else:
+        raise DmbwError("Uso: dmbw [select|user|lock]")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except DmbwError as error:
+        notify(str(error))
+        sys.exit(1)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        notify("Error al gestionar Bitwarden")
+        sys.exit(1)
