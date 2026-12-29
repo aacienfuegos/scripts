@@ -46,12 +46,33 @@ def systemctl(*args: str, check: bool = True, timeout: float = 12) -> bool:
     return result.returncode == 0
 
 
+def rbw_error(operation: str, stderr: bytes) -> str:
+    error = stderr.lower()
+    if b"incorrect password" in error or b"wrong password" in error:
+        reason = "contraseña maestra incorrecta"
+    elif b"cancel" in error:
+        reason = "desbloqueo cancelado"
+    elif b"pinentry" in error or b"assuan" in error:
+        reason = "error en el diálogo de contraseña maestra"
+    elif b"display" in error or b"xauthority" in error:
+        reason = "sesión gráfica no disponible"
+    elif b"failed to connect to rbw-agent" in error or b"failed to run rbw-agent" in error:
+        reason = "agente no disponible"
+    elif b"failed to login" in error or b"failed to log in" in error or b"failed to sync" in error or b"http" in error:
+        reason = "error de conexión o autenticación con el servidor"
+    elif b"failed to read" in error or b"failed to parse" in error or b"failed to load" in error:
+        reason = "error al leer los datos locales de rbw"
+    else:
+        reason = "error de rbw"
+    return f"Bitwarden ({operation}): {reason}"
+
+
 def rbw(*args: str, timeout: float = 120) -> bytes:
     result = subprocess.run([RBW, *args], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=timeout,
+                            stderr=subprocess.PIPE, timeout=timeout,
                             env={**os.environ, "RBW_AGENT": "/usr/bin/false", "RBW_PROFILE": ""})
     if result.returncode:
-        raise DmbwError("Bitwarden no pudo completar la operación")
+        raise DmbwError(rbw_error(args[0], result.stderr))
     return result.stdout
 
 
@@ -100,6 +121,10 @@ def start_menu() -> None:
         raise DmbwError("Abre Bitwarden desde la sesión gráfica")
     if sleep_marker().exists():
         raise DmbwError("La sesión está entrando en suspensión")
+    # The user manager can outlive X11; refresh only the graphical session variables.
+    graphical_env = [name for name in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_ID", "XDG_SESSION_TYPE")
+                     if name in os.environ]
+    systemctl("import-environment", *graphical_env)
     systemctl("stop", MENU)
     if systemctl("is-active", "--quiet", AGENT, check=False):
         try:
@@ -153,6 +178,7 @@ def login_choices(entries: list[dict]) -> dict[str, str]:
 
 
 def select_login() -> tuple[str, str] | None:
+    rbw("unlock")
     choices = login_choices(json.loads(rbw("list", "--raw")))
     if not choices:
         raise DmbwError("No hay entradas de inicio de sesión")
