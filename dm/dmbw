@@ -236,57 +236,45 @@ def stop_selection(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def type_username(username: str, timeout: float) -> None:
-    if not username:
-        notify("Esta entrada no tiene usuario")
-        return
-    if any(unicodedata.category(char).startswith("C") for char in username):
-        notify("El usuario contiene caracteres de control")
-        return
-    try:
-        subprocess.run(["/usr/bin/xdotool", "type", "--clearmodifiers", "--file", "-"],
-                       input=username.encode(), stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=timeout, check=True)
-    except subprocess.SubprocessError:
-        notify("No se pudo pegar el usuario")
-
-
 def copy_login() -> None:
-    paste_requested = False
+    swap_requested = False
 
-    def request_paste(_signum: int, _frame: object) -> None:
-        nonlocal paste_requested
-        paste_requested = True
+    def request_swap(_signum: int, _frame: object) -> None:
+        nonlocal swap_requested
+        swap_requested = True
 
-    signal.signal(signal.SIGUSR1, request_paste)
+    signal.signal(signal.SIGUSR1, request_swap)
     login = select_login()
     if login is None:
         return
     password, username = login
-    del login
-    owners = []
+    owners: dict[str, subprocess.Popen] = {}
     try:
         deadline = time.clock_gettime(time.CLOCK_BOOTTIME) + CLIPBOARD_SECONDS
         if username:
-            owners.append(own_selection("secondary", username))
-        owners.append(own_selection("clipboard", password))
-        del password
+            owners["primary"] = own_selection("primary", username)
+        owners["clipboard"] = own_selection("clipboard", password)
         time.sleep(0.1)
-        if any(owner.poll() is not None for owner in owners):
+        if any(owner.poll() is not None for owner in owners.values()):
             raise DmbwError("No se pudo copiar la credencial")
-        paste_requested = False
-        notify("Credencial copiada (30 s)")
+        swap_requested = False
+        username_active = False
+        notify("Contraseña copiada (30 s)")
         while time.clock_gettime(time.CLOCK_BOOTTIME) < deadline:
-            if paste_requested:
-                paste_requested = False
-                remaining = deadline - time.clock_gettime(time.CLOCK_BOOTTIME)
-                if remaining > 0:
-                    type_username(username, min(5, remaining))
-            if not username and all(owner.poll() is not None for owner in owners):
+            if swap_requested:
+                swap_requested = False
+                if username:
+                    username_active = not username_active
+                    stop_selection(owners["clipboard"])
+                    owners["clipboard"] = own_selection("clipboard", username if username_active else password)
+                    notify("Usuario en el portapapeles" if username_active else "Contraseña en el portapapeles")
+                else:
+                    notify("Esta entrada no tiene usuario")
+            if not username and owners["clipboard"].poll() is not None:
                 break
             time.sleep(0.05)
     finally:
-        for owner in owners:
+        for owner in owners.values():
             stop_selection(owner)
 
 
@@ -347,14 +335,14 @@ def main() -> int:
     protect_process()
     action = sys.argv[1] if len(sys.argv) > 1 else "select"
     if len(sys.argv) > 2:
-        raise DmbwError("Uso: dmbw [select|user|lock]")
+        raise DmbwError("Uso: dmbw [select|swap|lock]")
     if action == "_ready":
         agent_ready()
     elif action == "_select":
         copy_login()
     elif action == "_watch":
         watch_sleep()
-    elif action == "user":
+    elif action == "swap":
         if not systemctl("is-active", "--quiet", MENU, check=False):
             notify("No hay una credencial activa")
         else:
@@ -366,7 +354,7 @@ def main() -> int:
         lock_session()
         notify("Bóveda bloqueada")
     else:
-        raise DmbwError("Uso: dmbw [select|user|lock]")
+        raise DmbwError("Uso: dmbw [select|swap|lock]")
     return 0
 
 
