@@ -179,6 +179,10 @@ def login_choices(entries: list[dict]) -> dict[str, str]:
 
 def select_login() -> tuple[str, str] | None:
     rbw("unlock")
+    try:
+        rbw("sync", timeout=5)
+    except (DmbwError, subprocess.TimeoutExpired):
+        notify("No se pudo sincronizar; se usa la copia local")
     choices = login_choices(json.loads(rbw("list", "--raw")))
     if not choices:
         raise DmbwError("No hay entradas de inicio de sesión")
@@ -239,11 +243,12 @@ def type_username(username: str, timeout: float) -> None:
     if any(unicodedata.category(char).startswith("C") for char in username):
         notify("El usuario contiene caracteres de control")
         return
-    result = subprocess.run(["/usr/bin/xdotool", "type", "--clearmodifiers", "--file", "-"],
-                            input=username.encode(), stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=timeout, check=False)
-    if result.returncode:
-        raise DmbwError("No se pudo pegar el usuario")
+    try:
+        subprocess.run(["/usr/bin/xdotool", "type", "--clearmodifiers", "--file", "-"],
+                       input=username.encode(), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+    except subprocess.SubprocessError:
+        notify("No se pudo pegar el usuario")
 
 
 def copy_login() -> None:
