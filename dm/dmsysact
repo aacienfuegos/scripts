@@ -1,21 +1,33 @@
 #!/bin/sh
 
-# A dmenu wrapper script for system functions.
+choice=$(printf '%s\n' '🔒 lock' '🚪 leave dwm' '♻ renew dwm' '🐻 hibernate' '🔃 reboot' '🖥 shutdown' | dmenu) || exit 0
+init=$(readlink -f /sbin/init)
 
-# For non-systemd init systems.
-case "$(readlink -f /sbin/init)" in
-	*runit*) hib="sudo -A zzz" ;;
-	*openrc*) reb="sudo -A openrc-shutdown -r"; shut="sudo -A openrc-shutdown -p" ;;
+case "$choice" in
+    '🔒 lock')
+        dmbw lock &
+        exec slock ;;
+    '🚪 leave dwm')
+        dmbw lock
+        pkill -TERM -u "$USER" -x dwm ;;
+    '♻ renew dwm')
+        pkill -HUP -u "$USER" -x dwm ;;
+    '🐻 hibernate')
+        dmbw lock &
+        case "$init" in
+            *runit*) exec slock sudo -A zzz ;;
+            *) exec slock systemctl suspend-then-hibernate ;;
+        esac ;;
+    '🔃 reboot')
+        dmbw lock
+        case "$init" in
+            *openrc*) exec sudo -A openrc-shutdown -r ;;
+            *) exec systemctl reboot ;;
+        esac ;;
+    '🖥 shutdown')
+        dmbw lock
+        case "$init" in
+            *openrc*) exec sudo -A openrc-shutdown -p ;;
+            *) exec systemctl poweroff ;;
+        esac ;;
 esac
-
-cmds="\
-🔒 lock		slock
-🚪 leave dwm	kill -TERM $(pgrep -u $USER "\bdwm$")
-♻ renew dwm	kill -HUP $(pgrep -u $USER "\bdwm$")
-🐻 hibernate	slock ${hib:-systemctl suspend-then-hibernate -i}
-🔃 reboot	${reb:-sudo -A reboot}
-🖥 shutdown	${shut:-sudo -A shutdown -h now}"
-
-choice="$(echo "$cmds" | cut -d'	' -f 1 | dmenu)" || exit 1
-
-`echo "$cmds" | grep "^$choice	" | cut -d '	' -f2-`

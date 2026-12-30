@@ -18,6 +18,9 @@ apply() {
 	else
 		emulatekeyboard
 	fi
+	# numpad(mac) deja un nivel sin nombre y xdotool 4 aborta con BadAtom
+	setxkbmap -print | sed 's/numpad(mac)/numpad_local(mac)/' |
+		xkbcomp -w0 -I"$HOME/.config/x11/xkb" - "$DISPLAY"
 	# Un dispositivo recién conectado puede llegar sin la repetición configurada
 	xset r rate 300 50
 }
